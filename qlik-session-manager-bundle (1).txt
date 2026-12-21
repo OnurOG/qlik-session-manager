@@ -1,0 +1,1260 @@
+// Qlik Session Manager - tek dosyalik paket (self-extracting bundle)
+//
+// KULLANIM (Windows cmd):
+//   1) Bu dosyayi "bundle.js" adiyla kaydedin (uzanti .js olmali)
+//   2) node bundle.js                 -> ".\qlik-session-manager" klasorune acar
+//      node bundle.js C:\Apps\qsm     -> belirtilen klasore acar
+//      node bundle.js --force         -> mevcut dosyalarin uzerine yazar
+//
+// Dosyanin alt kismindaki "//|" ile baslayan satirlar paketlenmis proje dosyalaridir.
+// Her dosya SHA-256 ile dogrulanir; bozulma varsa acmadan once hata verir.
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const args = process.argv.slice(2);
+const force = args.includes('--force');
+const target = path.resolve(args.find((a) => !a.startsWith('--')) || 'qlik-session-manager');
+
+const lines = fs
+  .readFileSync(__filename, 'utf8')
+  .replace(/^\uFEFF/, '')
+  .replace(/\r\n/g, '\n')
+  .split('\n');
+
+const files = [];
+let cur = null;
+for (const line of lines) {
+  if (!line.startsWith('//|')) continue;
+  const body = line.slice(3);
+  if (cur === null) {
+    const m = body.match(/^=====FILE (.+) sha256=([0-9a-f]{64})=====$/);
+    if (m) cur = { path: m[1], sha: m[2], lines: [] };
+  } else if (body === '=====END=====') {
+    files.push(cur);
+    cur = null;
+  } else {
+    cur.lines.push(body);
+  }
+}
+
+if (cur !== null) {
+  console.error('[HATA] Paket eksik veya kesilmis (bitis isareti bulunamadi). Dosyayi tekrar indirin.');
+  process.exit(1);
+}
+if (files.length === 0) {
+  console.error('[HATA] Pakette dosya bulunamadi. Dosya bozulmus olabilir.');
+  process.exit(1);
+}
+
+// Once hepsini dogrula, sonra yaz.
+const verified = [];
+let bad = 0;
+for (const f of files) {
+  const content = f.lines.join('\n');
+  const sha = crypto.createHash('sha256').update(content, 'utf8').digest('hex');
+  const dest = path.resolve(target, f.path);
+  if (sha !== f.sha) {
+    console.error(`[HATA] Checksum uyusmuyor: ${f.path}`);
+    bad++;
+  } else if (dest !== target && !dest.startsWith(target + path.sep)) {
+    console.error(`[HATA] Gecersiz yol: ${f.path}`);
+    bad++;
+  } else {
+    verified.push({ dest, rel: f.path, content });
+  }
+}
+if (bad > 0) {
+  console.error(`\n${bad} dosya dogrulanamadi, hicbir sey yazilmadi.`);
+  process.exit(1);
+}
+
+let written = 0;
+let skipped = 0;
+for (const v of verified) {
+  if (fs.existsSync(v.dest) && !force) {
+    console.log(`  atlandi (var)  ${v.rel}`);
+    skipped++;
+    continue;
+  }
+  fs.mkdirSync(path.dirname(v.dest), { recursive: true });
+  fs.writeFileSync(v.dest, v.content, 'utf8');
+  console.log(`  yazildi        ${v.rel}`);
+  written++;
+}
+
+// Sertifika ve log klasorleri repoda yok, burada olusturuyoruz.
+fs.mkdirSync(path.join(target, 'certs', 'prod'), { recursive: true });
+fs.mkdirSync(path.join(target, 'logs'), { recursive: true });
+
+console.log(`\nTamam: ${written} dosya yazildi, ${skipped} atlandi.  Hedef: ${target}`);
+console.log('\nSiradaki adimlar:');
+console.log(`  cd "${target}"`);
+console.log('  copy config\\environments.example.json config\\environments.json');
+console.log('  (certs\\prod\\ altina client.pem, client_key.pem, root.pem koyun)');
+console.log('  node src\\selftest.js');
+console.log('  node src\\server.js');
+
+// ===== PAKETLENMIS DOSYALAR (asagidaki satirlari degistirmeyin) =====
+//|=====FILE .gitignore sha256=ebb6a4ecc8fc15875eff5b756ea40c34040515d084fc16a826b4036de5098316=====
+//|node_modules/
+//|config/environments.json
+//|certs/
+//|logs/
+//|*.pem
+//|*.key
+//|*.pfx
+//|.env
+//|
+//|=====END=====
+//|=====FILE README.md sha256=cd0549e88c53c6cec2589d4c20d3d32d081dd4c99573821729563e7950a8ef3a=====
+//|# Qlik Session Manager (Faz 2: dinamik keşif)
+//|
+//|Qlik Sense Enterprise on Windows ortamlarında proxy (host) ve virtual proxy bazında aktif session'ları izler, kullanıcı bazında gruplar ve kill aksiyonu sunar.
+//|
+//|- Harici bağımlılık yok: `npm install` gerekmez, sadece Node.js yeterli (Node 18 veya üstü).
+//|- Arayüz ve uygulama girişi henüz yok (Faz 3 / Faz 4). Varsayılan olarak sadece `127.0.0.1` üzerinde dinler.
+//|
+//|## Nasıl çalışır (dinamik keşif)
+//|
+//|Config'e sadece merkezi node'un adı (`qrs.host`) yazılır. Gerisini uygulama kendisi bulur:
+//|
+//|1. Merkezi QRS'ten proxy servisi aktif olan node'lar alınır:
+//|   `GET https://<merkez>:4242/qrs/servernodeconfiguration?filter=proxyEnabled eq true`
+//|2. Her node'un kendi QRS'inden o node'daki proxy servisine **bağlı** virtual proxy prefix'leri alınır:
+//|   `GET https://<node>:4242/qrs/proxyservice/local`
+//|3. Her `host + prefix` çifti için session sorgusu atılır (4243 portu):
+//|   `GET https://<node>:4243/qps/<prefix>/session` (default virtual proxy için `/qps/session`)
+//|
+//|Bağlı olmayan (atıl) virtual proxy'lere istek atılmaz. Keşif sonucu `discoveryCacheMinutes` (varsayılan 5 dk) boyunca cache'lenir. Yeni bir virtual proxy bağlanırsa en geç o süre içinde görünür, hemen görmek için `?rediscover=1` kullanılır.
+//|
+//|Dayanıklılık: Merkez QRS yanıt vermezse son başarılı keşif sonucu kullanılır (`stale: true`). Bir node'un VP listesi alınamazsa ve önceki başarılı liste varsa o kullanılır. Hiç liste yoksa o node yanıtta hata hücresi olarak (`virtualProxy: null`) görünür ve `partial: true` olur, yani sayılar eksik olabilir.
+//|
+//|## Kurulum (Windows, cmd)
+//|
+//|1. Sertifikaları QMC > Certificates'tan export edip şu yapıya koyun (bu klasör `.gitignore`'dadır):
+//|
+//|   ```
+//|   certs\prod\client.pem
+//|   certs\prod\client_key.pem
+//|   certs\prod\root.pem
+//|   ```
+//|
+//|2. Config dosyasını oluşturun (daha önce oluşturduysanız aşağıdaki "Mevcut config'i güncelleme"ye bakın):
+//|
+//|   ```
+//|   copy config\environments.example.json config\environments.json
+//|   ```
+//|
+//|3. Bağlantı ve keşif testi (sunucuyu başlatmadan):
+//|
+//|   ```
+//|   node src\selftest.js
+//|   ```
+//|
+//|4. Sunucuyu başlatın:
+//|
+//|   ```
+//|   node src\server.js
+//|   ```
+//|
+//|### Mevcut config'i güncelleme (Faz 1'den geçiş)
+//|
+//|`config\environments.json` içindeki ortama şu bloğu ekleyin:
+//|
+//|```json
+//|"qrs": { "host": "merkez.domain.com", "port": 4242 },
+//|```
+//|
+//|`qrs.host` varsa `proxies` ve `virtualProxies` alanları **yok sayılır**, silmeniz gerekmez. İsterseniz `thresholds`'un yanına `"discoveryCacheMinutes": 5` de ekleyebilirsiniz (zorunlu değil).
+//|
+//|## Config alanları
+//|
+//|| Alan | Açıklama |
+//||---|---|
+//|| `thresholds.warn` / `critical` | Renk eşikleri. 1-2 yeşil, 3-4 sarı, 5+ kırmızı (varsayılan 3 / 5) |
+//|| `cacheSeconds` | Session listesi cache süresi (varsayılan 5 sn) |
+//|| `discoveryCacheMinutes` | Proxy/VP keşif cache süresi (varsayılan 5 dk) |
+//|| `concurrency` | Aynı anda en fazla kaç Qlik isteği atılacağı (varsayılan 10) |
+//|| `environments[].id` / `name` | Kısa kimlik (URL'de kullanılır) ve görünen ad |
+//|| `environments[].enabled` | `false` ise ortam yüklenmez (sertifikaları da aranmaz) |
+//|| `environments[].qrs` | `{ "host": "merkez", "port": 4242 }` → dinamik keşfi açar |
+//|| `environments[].qps.port` | Session API portu (varsayılan 4243) |
+//|| `environments[].hostSuffix` | QRS'ten gelen `hostName` noktasız (kısa ad) ise sonuna eklenir. Örn. `".domain.com"` |
+//|| `environments[].qlikUser` | `X-Qlik-User` değeri (`directory` + `id`) |
+//|| `environments[].certs` | Sertifika yolları (proje klasörüne göre), gerekirse `passphrase` |
+//|| `environments[].skipHostnameCheck` | `true` ise sertifika zinciri yine doğrulanır ama hostname eşleşmesi atlanır |
+//|| `environments[].proxies` / `virtualProxies` | Sadece `qrs` olmayan **statik** modda kullanılır |
+//|
+//|Yeni ortam eklemek için `environments` listesine bir kayıt daha ekleyin (örnek dosyada `test` ortamı `enabled: false` ile hazır) ve sertifikalarını `certs\<id>\` altına koyun.
+//|
+//|## API
+//|
+//|Tarayıcıdan GET endpoint'lerine bakabilirsiniz:
+//|
+//|- `GET /api/environments` ortam listesi
+//|- `GET /api/environments/prod/discovery` keşfedilen node'lar ve host+VP listesi (`?rediscover=1` yeniden keşfeder)
+//|- `GET /api/environments/prod/users` (`?refresh=1` session cache'ini atlar, `?rediscover=1` keşfi de yeniler)
+//|
+//|`users` yanıtında `metrics` (tekil kullanıcı, toplam session, kırmızı/sarı hücre sayıları), `cells` (her host+VP için sayı ve renk), `users` (kullanıcı bazında, host/VP kırılımlı session ID'ler) ve `discovery` (keşif durumu) bulunur.
+//|
+//|### Kill
+//|
+//|Kill her zaman **seçilen host + virtual proxy** ile sınırlıdır. Yalnızca keşfedilen listedeki çiftlere izin verilir. Default virtual proxy için `virtualProxy` değeri `""` olur.
+//|
+//|Kullanıcının o host + VP'deki tüm session'ları:
+//|
+//|```
+//|curl -X POST http://127.0.0.1:3000/api/environments/prod/kill-user -H "Content-Type: application/json" -d "{\"host\":\"proxy2.domain.com\",\"virtualProxy\":\"vp1\",\"userDirectory\":\"DOMAIN\",\"userId\":\"testuser\"}"
+//|```
+//|
+//|Tek session:
+//|
+//|```
+//|curl -X POST http://127.0.0.1:3000/api/environments/prod/kill-session -H "Content-Type: application/json" -d "{\"host\":\"proxy2.domain.com\",\"virtualProxy\":\"vp1\",\"sessionId\":\"GUID-BURAYA\"}"
+//|```
+//|
+//|Her kill sonrası liste yeniden çekilip doğrulanır (`remaining` 0 olmalı). Tüm kill işlemleri `logs\audit.log` dosyasına satır satır JSON olarak yazılır.
+//|
+//|## Sorun giderme
+//|
+//|| Belirti | Olası neden |
+//||---|---|
+//|| `KESIF HATASI ... ECONNREFUSED/ETIMEDOUT` | Merkeze 4242 portu kapalı veya firewall |
+//|| Bir node için `HATA ... VP listesi alinamadi` | Uygulama sunucusundan o node'un **4242** portuna erişim yok (`/qrs/proxyservice/local` her node'un kendi QRS'ine gider) |
+//|| `Yanitta virtualProxies listesi bulunamadi` | Beklenen alan yanıtta yok, yanıtın yapısını (alan adlarını) paylaşın |
+//|| `ERR_TLS_CERT_ALTNAME_INVALID` | `hostName` sertifikadaki isimle eşleşmiyor. `hostSuffix` deneyin veya `skipHostnameCheck: true` yapın |
+//|| `UNABLE_TO_VERIFY_LEAF_SIGNATURE` | `root.pem` yanlış veya farklı ortamın sertifikası |
+//|| `HTTP 403` | `qlikUser` yetkisiz veya yanlış yazılmış |
+//|| `HTTP 404` (session sorgusu) | Prefix'e ait VP o proxy'de çalışmıyor olabilir, `?rediscover=1` deneyin |
+//|
+//|## Güvenlik notları
+//|
+//|- Sertifikalar Qlik'e yüksek yetkiyle bağlanma anahtarıdır. Repoya girmez, paylaşılmaz.
+//|- Kimlik doğrulama yoktur. `server.host` değerini ağa açacaksanız önce Faz 4'ü bekleyin veya en azından Windows Firewall'da yalnızca kendi IP'nize izin verin.
+//|- Kill endpoint'leri yalnızca keşfedilen host ve virtual proxy çiftlerine istek atar.
+//|
+//|## Yol haritası
+//|
+//|- Faz 3: arayüz (ortam seçimi, kullanıcı listesi, renkler, detay paneli, kill butonu)
+//|- Faz 4: AD girişi, yetkilendirme, HTTPS, IP allowlist, Windows servisi
+//|
+//|=====END=====
+//|=====FILE config/environments.example.json sha256=f45445f6b844c57287999e0ae68b656ffd1e4f681eb6c921da7f9d36f81092e0=====
+//|{
+//|  "server": {
+//|    "host": "127.0.0.1",
+//|    "port": 3000
+//|  },
+//|  "thresholds": {
+//|    "warn": 3,
+//|    "critical": 5
+//|  },
+//|  "cacheSeconds": 5,
+//|  "discoveryCacheMinutes": 5,
+//|  "concurrency": 10,
+//|  "environments": [
+//|    {
+//|      "id": "prod",
+//|      "name": "Production",
+//|      "qrs": { "host": "central.domain.com", "port": 4242 },
+//|      "qps": { "port": 4243 },
+//|      "hostSuffix": "",
+//|      "qlikUser": { "directory": "DOMAIN", "id": "Admin" },
+//|      "certs": {
+//|        "client": "certs/prod/client.pem",
+//|        "key": "certs/prod/client_key.pem",
+//|        "ca": "certs/prod/root.pem",
+//|        "passphrase": ""
+//|      },
+//|      "requestTimeoutMs": 10000,
+//|      "skipHostnameCheck": false
+//|    },
+//|    {
+//|      "id": "test",
+//|      "name": "Test (ikinci ortam ornegi)",
+//|      "enabled": false,
+//|      "qrs": { "host": "central-test.domain.com", "port": 4242 },
+//|      "qlikUser": { "directory": "DOMAIN", "id": "Admin" },
+//|      "certs": {
+//|        "client": "certs/test/client.pem",
+//|        "key": "certs/test/client_key.pem",
+//|        "ca": "certs/test/root.pem",
+//|        "passphrase": ""
+//|      }
+//|    }
+//|  ]
+//|}
+//|
+//|=====END=====
+//|=====FILE package.json sha256=42fd340d0627a1885a91f5be37c2f2487fc51eddd67226b7df6d49e7d011da5d=====
+//|{
+//|  "name": "qlik-session-manager",
+//|  "version": "0.2.0",
+//|  "private": true,
+//|  "description": "Qlik Sense (Windows) coklu proxy / virtual proxy session izleme ve kill araci",
+//|  "main": "src/server.js",
+//|  "scripts": {
+//|    "start": "node src/server.js",
+//|    "selftest": "node src/selftest.js"
+//|  },
+//|  "engines": {
+//|    "node": ">=18"
+//|  }
+//|}
+//|
+//|=====END=====
+//|=====FILE src/actions.js sha256=732934c9eddb687df5552bf8121b003e49409839bc2bf984763e1bf1ae39609e=====
+//|'use strict';
+//|const client = require('./qlikClient');
+//|const audit = require('./audit');
+//|const { invalidate } = require('./aggregator');
+//|const { getDiscovery } = require('./discovery');
+//|const { httpError, describeError } = require('./util');
+//|
+//|const GUID = /^[0-9a-fA-F-]{36}$/;
+//|const same = (a, b) => String(a || '').toLowerCase() === String(b || '').toLowerCase();
+//|
+//|function str(v, name) {
+//|  const s = String(v == null ? '' : v).trim();
+//|  if (!s || s.length > 256) throw httpError(400, `Gecersiz alan: ${name}`);
+//|  return s;
+//|}
+//|
+//|// Sadece kesfedilen (veya config'teki) host + virtual proxy ciftlerine istek atilabilir.
+//|async function resolveTarget(config, env, body) {
+//|  let disc;
+//|  try {
+//|    disc = await getDiscovery(config, env);
+//|  } catch (e) {
+//|    throw httpError(502, `Proxy kesfi basarisiz: ${describeError(e)}`);
+//|  }
+//|  const wanted = String(body.host || '').toLowerCase();
+//|  const vp = String(body.virtualProxy || '');
+//|  const t = disc.targets.find((x) => x.host.toLowerCase() === wanted && x.virtualProxy === vp);
+//|  if (!t) throw httpError(400, 'Gecersiz host / virtual proxy (kesfedilen listede yok)');
+//|  return { proxy: { host: t.host, port: t.port }, vp };
+//|}
+//|
+//|// Bir kullanicinin SECILEN host + virtual proxy'deki tum session'larini dusurur.
+//|async function killUser(config, env, body, ctx) {
+//|  const { proxy, vp } = await resolveTarget(config, env, body);
+//|  const dir = str(body.userDirectory, 'userDirectory');
+//|  const id = str(body.userId, 'userId');
+//|  const mine = (s) => same(s.userDirectory, dir) && same(s.userId, id);
+//|
+//|  const entry = {
+//|    action: 'kill-user',
+//|    env: env.id,
+//|    host: proxy.host,
+//|    virtualProxy: vp,
+//|    userDirectory: dir,
+//|    userId: id,
+//|    actor: ctx.actor,
+//|    ip: ctx.ip,
+//|  };
+//|
+//|  try {
+//|    const before = (await client.listSessions(env, proxy, vp)).filter(mine);
+//|    entry.sessionIds = before.map((s) => s.sessionId);
+//|    if (before.length === 0) {
+//|      audit.write({ ...entry, result: 'no-sessions' });
+//|      return { ok: true, killed: 0, remaining: 0, note: 'Bu host/virtual proxy uzerinde session bulunamadi' };
+//|    }
+//|
+//|    await client.deleteUserSessions(env, proxy, vp, dir, id);
+//|
+//|    const after = (await client.listSessions(env, proxy, vp)).filter(mine);
+//|    const left = new Set(after.map((s) => s.sessionId));
+//|    const killed = before.filter((s) => !left.has(s.sessionId)).length;
+//|    audit.write({ ...entry, result: 'ok', killed, remaining: after.length });
+//|    invalidate(env.id);
+//|    return { ok: after.length === 0, killed, remaining: after.length };
+//|  } catch (e) {
+//|    audit.write({ ...entry, result: 'error', error: describeError(e) });
+//|    invalidate(env.id);
+//|    throw httpError(502, `Kill basarisiz: ${describeError(e)}`);
+//|  }
+//|}
+//|
+//|// Tek bir session'i dusurur.
+//|async function killSession(config, env, body, ctx) {
+//|  const { proxy, vp } = await resolveTarget(config, env, body);
+//|  const sessionId = str(body.sessionId, 'sessionId');
+//|  if (!GUID.test(sessionId)) throw httpError(400, 'sessionId GUID formatinda olmali');
+//|
+//|  const entry = {
+//|    action: 'kill-session',
+//|    env: env.id,
+//|    host: proxy.host,
+//|    virtualProxy: vp,
+//|    sessionId,
+//|    actor: ctx.actor,
+//|    ip: ctx.ip,
+//|  };
+//|
+//|  try {
+//|    await client.deleteSession(env, proxy, vp, sessionId);
+//|    const after = await client.listSessions(env, proxy, vp);
+//|    const stillThere = after.some((s) => same(s.sessionId, sessionId));
+//|    audit.write({ ...entry, result: stillThere ? 'still-exists' : 'ok' });
+//|    invalidate(env.id);
+//|    return { ok: !stillThere, remaining: stillThere ? 1 : 0 };
+//|  } catch (e) {
+//|    audit.write({ ...entry, result: 'error', error: describeError(e) });
+//|    invalidate(env.id);
+//|    throw httpError(502, `Kill basarisiz: ${describeError(e)}`);
+//|  }
+//|}
+//|
+//|module.exports = { killUser, killSession };
+//|
+//|=====END=====
+//|=====FILE src/aggregator.js sha256=53af35c183859962b751c7bb08ef9991a6faba919c0e2fdc99d87445dd63d382=====
+//|'use strict';
+//|const client = require('./qlikClient');
+//|const { getDiscovery } = require('./discovery');
+//|const { describeError, httpError, mapLimit } = require('./util');
+//|
+//|const cache = new Map(); // envId -> { ts, promise }
+//|const RANK = { none: 0, green: 1, yellow: 2, red: 3 };
+//|
+//|// 0 -> none, 1-2 -> green, 3-4 -> yellow, >=5 -> red (esikler config'ten gelir)
+//|function levelOf(count, t) {
+//|  if (count <= 0) return 'none';
+//|  if (count >= t.critical) return 'red';
+//|  if (count >= t.warn) return 'yellow';
+//|  return 'green';
+//|}
+//|
+//|function buildSnapshot(env, results, t) {
+//|  const users = new Map();
+//|  const cells = [];
+//|  const hostStats = new Map();
+//|
+//|  for (const r of results) {
+//|    const host = r.proxy.host;
+//|    const vp = r.vp; // null: bu host'un VP listesi alinamadi
+//|    const cellUsers = new Set();
+//|
+//|    if (!hostStats.has(host)) hostStats.set(host, { host, ok: true, sessions: 0, users: new Set() });
+//|    const hs = hostStats.get(host);
+//|
+//|    if (r.ok) {
+//|      for (const s of r.sessions) {
+//|        const key = `${s.userDirectory}\\${s.userId}`.toLowerCase();
+//|        cellUsers.add(key);
+//|        hs.users.add(key);
+//|        hs.sessions++;
+//|
+//|        let u = users.get(key);
+//|        if (!u) {
+//|          u = {
+//|            key,
+//|            userDirectory: s.userDirectory,
+//|            userId: s.userId,
+//|            userPrincipalName: s.userPrincipalName,
+//|            totalSessions: 0,
+//|            locations: [],
+//|          };
+//|          users.set(key, u);
+//|        }
+//|        let loc = u.locations.find((l) => l.host === host && l.virtualProxy === vp);
+//|        if (!loc) {
+//|          loc = { host, virtualProxy: vp, count: 0, level: 'none', sessions: [] };
+//|          u.locations.push(loc);
+//|        }
+//|        loc.sessions.push({ sessionId: s.sessionId, attributes: s.attributes });
+//|        loc.count++;
+//|        u.totalSessions++;
+//|      }
+//|    } else {
+//|      hs.ok = false;
+//|    }
+//|
+//|    const count = r.ok ? r.sessions.length : 0;
+//|    cells.push({
+//|      host,
+//|      virtualProxy: vp,
+//|      ok: r.ok,
+//|      error: r.error || null,
+//|      sessionCount: count,
+//|      distinctUsers: cellUsers.size,
+//|      level: r.ok ? levelOf(count, t) : 'error',
+//|    });
+//|  }
+//|
+//|  const userList = [...users.values()].map((u) => {
+//|    for (const l of u.locations) l.level = levelOf(l.count, t);
+//|    u.locations.sort((a, b) => b.count - a.count);
+//|    u.maxCount = u.locations[0].count;
+//|    u.level = u.locations.reduce((acc, l) => (RANK[l.level] > RANK[acc] ? l.level : acc), 'none');
+//|    u.hosts = [...new Set(u.locations.map((l) => l.host))];
+//|    u.multiHost = u.hosts.length > 1;
+//|    return u;
+//|  });
+//|  userList.sort(
+//|    (a, b) =>
+//|      b.maxCount - a.maxCount ||
+//|      b.totalSessions - a.totalSessions ||
+//|      a.userId.localeCompare(b.userId)
+//|  );
+//|
+//|  const failedCells = cells.filter((c) => !c.ok).length;
+//|  return {
+//|    environment: { id: env.id, name: env.name },
+//|    generatedAt: new Date().toISOString(),
+//|    // true ise en az bir sorgu veya node kesfi basarisiz: sayilar eksik olabilir.
+//|    partial: failedCells > 0,
+//|    thresholds: t,
+//|    metrics: {
+//|      distinctUsers: userList.length, // tum proxy'lerde tekil kullanici
+//|      totalSessions: cells.reduce((n, c) => n + c.sessionCount, 0),
+//|      redCells: cells.filter((c) => c.level === 'red').length,
+//|      yellowCells: cells.filter((c) => c.level === 'yellow').length,
+//|      queries: { total: cells.length, failed: failedCells },
+//|      hosts: [...hostStats.values()].map((h) => ({
+//|        host: h.host,
+//|        ok: h.ok,
+//|        sessions: h.sessions,
+//|        distinctUsers: h.users.size,
+//|      })),
+//|    },
+//|    cells,
+//|    users: userList,
+//|  };
+//|}
+//|
+//|async function fetchSnapshot(config, env, rediscover) {
+//|  let disc;
+//|  try {
+//|    disc = await getDiscovery(config, env, rediscover);
+//|  } catch (e) {
+//|    const where = env.qrs ? `${env.qrs.host}:${env.qrs.port}` : env.id;
+//|    throw httpError(502, `Proxy kesfi basarisiz (${where}): ${describeError(e)}`);
+//|  }
+//|
+//|  const tasks = disc.targets.map((t) => ({ proxy: { host: t.host, port: t.port }, vp: t.virtualProxy }));
+//|  const results = await mapLimit(tasks, config.concurrency, async (t) => {
+//|    try {
+//|      const sessions = await client.listSessions(env, t.proxy, t.vp);
+//|      return { ...t, ok: true, sessions };
+//|    } catch (e) {
+//|      return { ...t, ok: false, error: describeError(e) };
+//|    }
+//|  });
+//|
+//|  // VP listesi alinamayan node'lar: sessionlari sayilamadi, hata hucresi olarak gosterilir.
+//|  for (const n of disc.nodes) {
+//|    if (!n.ok) {
+//|      results.push({ proxy: { host: n.host }, vp: null, ok: false, error: `VP listesi alinamadi: ${n.error}` });
+//|    }
+//|  }
+//|
+//|  const snap = buildSnapshot(env, results, config.thresholds);
+//|  snap.discovery = {
+//|    mode: disc.mode,
+//|    discoveredAt: disc.discoveredAt,
+//|    stale: disc.stale,
+//|    error: disc.error,
+//|    nodes: disc.nodes.map((n) => ({
+//|      host: n.host,
+//|      ok: n.ok,
+//|      stale: n.stale,
+//|      error: n.error,
+//|      virtualProxies: n.prefixes.length,
+//|    })),
+//|  };
+//|  return snap;
+//|}
+//|
+//|// Kisa sureli cache: ayni anda birden fazla tarayici sorgu yagmuruna yol acmasin.
+//|function getSnapshot(config, env, { refresh = false, rediscover = false } = {}) {
+//|  const ttl = config.cacheSeconds * 1000;
+//|  const hit = cache.get(env.id);
+//|  if (!refresh && !rediscover && hit && Date.now() - hit.ts < ttl) return hit.promise;
+//|  const promise = fetchSnapshot(config, env, rediscover);
+//|  cache.set(env.id, { ts: Date.now(), promise });
+//|  promise.catch(() => {
+//|    const c = cache.get(env.id);
+//|    if (c && c.promise === promise) cache.delete(env.id);
+//|  });
+//|  return promise;
+//|}
+//|
+//|function invalidate(envId) {
+//|  cache.delete(envId);
+//|}
+//|
+//|module.exports = { getSnapshot, invalidate, buildSnapshot, levelOf };
+//|
+//|=====END=====
+//|=====FILE src/audit.js sha256=c3f0dbe2d70929daa22e84fea0943bf72ed8103500d9cdbe6e8e5ff943f08c1d=====
+//|'use strict';
+//|const fs = require('fs');
+//|const path = require('path');
+//|
+//|const dir = path.resolve(__dirname, '..', 'logs');
+//|const file = path.join(dir, 'audit.log');
+//|
+//|// Her kill islemi tek satir JSON olarak yazilir.
+//|function write(entry) {
+//|  try {
+//|    fs.mkdirSync(dir, { recursive: true });
+//|    fs.appendFileSync(file, JSON.stringify({ ts: new Date().toISOString(), ...entry }) + '\n', 'utf8');
+//|  } catch (e) {
+//|    console.error('[AUDIT HATASI]', e.message);
+//|  }
+//|  console.log('[AUDIT]', JSON.stringify(entry));
+//|}
+//|
+//|module.exports = { write };
+//|
+//|=====END=====
+//|=====FILE src/config.js sha256=0cb58c6519585b738110998f0fa05fae00a4557a18087208eb2af890d11f2935=====
+//|'use strict';
+//|const fs = require('fs');
+//|const path = require('path');
+//|
+//|const ROOT = path.resolve(__dirname, '..');
+//|
+//|function readJson(file) {
+//|  // Windows Notepad BOM ekleyebilir, temizliyoruz.
+//|  const text = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+//|  try {
+//|    return JSON.parse(text);
+//|  } catch (e) {
+//|    throw new Error(`Config JSON hatali (${file}): ${e.message}`);
+//|  }
+//|}
+//|
+//|function readFileChecked(p, label) {
+//|  const full = path.resolve(ROOT, p);
+//|  if (!fs.existsSync(full)) throw new Error(`${label} dosyasi bulunamadi: ${full}`);
+//|  return fs.readFileSync(full);
+//|}
+//|
+//|function normalizeProxy(p, defaultPort) {
+//|  const obj = typeof p === 'string' ? { host: p } : p;
+//|  if (!obj || !obj.host) throw new Error('Her proxy icin "host" gerekli');
+//|  return { host: String(obj.host).trim(), port: obj.port || defaultPort };
+//|}
+//|
+//|function normalizeVps(list) {
+//|  const src = Array.isArray(list) && list.length ? list : [''];
+//|  const out = [];
+//|  for (const v of src) {
+//|    const clean = String(v || '').trim().replace(/^\/+|\/+$/g, '');
+//|    if (clean.includes('/')) throw new Error(`Virtual proxy prefix "/" iceremez: ${v}`);
+//|    if (!out.includes(clean)) out.push(clean);
+//|  }
+//|  return out;
+//|}
+//|
+//|function loadConfig() {
+//|  const file = process.env.QLIK_CONFIG
+//|    ? path.resolve(process.env.QLIK_CONFIG)
+//|    : path.join(ROOT, 'config', 'environments.json');
+//|
+//|  if (!fs.existsSync(file)) {
+//|    throw new Error(
+//|      `Config bulunamadi: ${file}\n` +
+//|        'config/environments.example.json dosyasini config/environments.json olarak kopyalayip duzenleyin.'
+//|    );
+//|  }
+//|
+//|  const raw = readJson(file);
+//|  const cfg = {
+//|    server: { host: '127.0.0.1', port: 3000, ...(raw.server || {}) },
+//|    thresholds: { warn: 3, critical: 5, ...(raw.thresholds || {}) },
+//|    cacheSeconds: raw.cacheSeconds ?? 5,
+//|    discoveryCacheMinutes: raw.discoveryCacheMinutes ?? 5,
+//|    concurrency: raw.concurrency ?? 10,
+//|    environments: [],
+//|  };
+//|
+//|  if (!Array.isArray(raw.environments) || raw.environments.length === 0) {
+//|    throw new Error('Config icinde en az bir "environments" kaydi olmali');
+//|  }
+//|
+//|  const ids = new Set();
+//|  for (const e of raw.environments) {
+//|    if (e.enabled === false) continue; // devre disi ortamlar yuklenmez
+//|
+//|    if (!e.id || !/^[a-z0-9_-]+$/i.test(e.id)) {
+//|      throw new Error(`Gecersiz ortam id: "${e.id}" (sadece harf, rakam, - ve _)`);
+//|    }
+//|    if (ids.has(e.id)) throw new Error(`Tekrar eden ortam id: ${e.id}`);
+//|    ids.add(e.id);
+//|
+//|    if (!e.qlikUser || !e.qlikUser.directory || !e.qlikUser.id) {
+//|      throw new Error(`[${e.id}] qlikUser.directory ve qlikUser.id gerekli`);
+//|    }
+//|    if (!e.certs || !e.certs.client || !e.certs.key || !e.certs.ca) {
+//|      throw new Error(`[${e.id}] certs.client, certs.key ve certs.ca gerekli`);
+//|    }
+//|
+//|    // qrs.host varsa dinamik kesif, yoksa statik proxy + virtualProxies listesi.
+//|    const dynamic = !!(e.qrs && e.qrs.host);
+//|    if (!dynamic && (!Array.isArray(e.proxies) || e.proxies.length === 0)) {
+//|      throw new Error(`[${e.id}] qrs.host (dinamik kesif) veya en az bir proxy (statik) gerekli`);
+//|    }
+//|    const qpsPort = (e.qps && e.qps.port) || 4243;
+//|
+//|    cfg.environments.push({
+//|      id: e.id,
+//|      name: e.name || e.id,
+//|      mode: dynamic ? 'qrs' : 'static',
+//|      qrs: dynamic ? { host: String(e.qrs.host).trim(), port: e.qrs.port || 4242 } : null,
+//|      qps: { port: qpsPort },
+//|      // QRS'ten gelen hostName noktasiz (kisa ad) ise sonuna eklenir. Ornek: ".domain.com"
+//|      hostSuffix: e.hostSuffix ? '.' + String(e.hostSuffix).replace(/^\.+/, '') : '',
+//|      qlikUser: e.qlikUser,
+//|      tls: {
+//|        cert: readFileChecked(e.certs.client, `[${e.id}] client sertifikasi`),
+//|        key: readFileChecked(e.certs.key, `[${e.id}] client key`),
+//|        ca: readFileChecked(e.certs.ca, `[${e.id}] root sertifikasi`),
+//|        passphrase: e.certs.passphrase || undefined,
+//|      },
+//|      proxies: dynamic ? [] : e.proxies.map((p) => normalizeProxy(p, qpsPort)),
+//|      virtualProxies: dynamic ? [] : normalizeVps(e.virtualProxies),
+//|      requestTimeoutMs: e.requestTimeoutMs || 10000,
+//|      skipHostnameCheck: !!e.skipHostnameCheck,
+//|    });
+//|  }
+//|
+//|  if (cfg.environments.length === 0) throw new Error('Etkin (enabled) ortam yok');
+//|  return cfg;
+//|}
+//|
+//|module.exports = { loadConfig };
+//|
+//|=====END=====
+//|=====FILE src/discovery.js sha256=504e9b1c0ab9955672acc211428112e84028ca99c3340036f5a17b8d21c90a7a=====
+//|'use strict';
+//|// Hangi host + virtual proxy ciftlerine session sorgusu atilacagini belirler.
+//|//  - dinamik mod (qrs.host var): merkezi QRS'ten proxy node'lari, sonra her node'un kendi
+//|//    QRS'inden bagli virtual proxy prefix'leri cekilir
+//|//  - statik mod: config'teki proxies x virtualProxies
+//|const client = require('./qlikClient');
+//|const { describeError, mapLimit } = require('./util');
+//|
+//|const state = new Map(); // envId -> { ts, promise, last }
+//|
+//|function toHost(env, hostName) {
+//|  const h = String(hostName).trim();
+//|  return env.hostSuffix && !h.includes('.') ? h + env.hostSuffix : h;
+//|}
+//|
+//|function staticDiscovery(env) {
+//|  const targets = [];
+//|  for (const p of env.proxies) {
+//|    for (const vp of env.virtualProxies) targets.push({ host: p.host, port: p.port, virtualProxy: vp });
+//|  }
+//|  return {
+//|    mode: 'static',
+//|    discoveredAt: null,
+//|    stale: false,
+//|    error: null,
+//|    nodes: env.proxies.map((p) => ({ host: p.host, ok: true, stale: false, error: null, prefixes: env.virtualProxies })),
+//|    targets,
+//|  };
+//|}
+//|
+//|async function discover(env, prev) {
+//|  const raw = await client.listProxyNodes(env); // merkez basarisizsa hata firlatir
+//|
+//|  const seen = new Set();
+//|  const nodes = [];
+//|  for (const n of raw) {
+//|    const host = toHost(env, n.hostName);
+//|    if (seen.has(host.toLowerCase())) continue;
+//|    seen.add(host.toLowerCase());
+//|    nodes.push({ id: n.id, name: n.name, host });
+//|  }
+//|
+//|  const results = await mapLimit(nodes, 5, async (node) => {
+//|    try {
+//|      const prefixes = await client.getLocalProxyPrefixes(env, node.host);
+//|      return { ...node, ok: true, stale: false, error: null, prefixes };
+//|    } catch (e) {
+//|      // Node bu sefer cevap vermediyse, varsa onceki basarili listeyi kullan.
+//|      const old = prev && prev.nodes.find((x) => x.host === node.host && x.ok);
+//|      if (old) return { ...node, ok: true, stale: true, error: describeError(e), prefixes: old.prefixes };
+//|      return { ...node, ok: false, stale: false, error: describeError(e), prefixes: [] };
+//|    }
+//|  });
+//|
+//|  const targets = [];
+//|  for (const n of results) {
+//|    if (!n.ok) continue;
+//|    for (const p of n.prefixes) targets.push({ host: n.host, port: env.qps.port, virtualProxy: p });
+//|  }
+//|  return { mode: 'qrs', discoveredAt: new Date().toISOString(), stale: false, error: null, nodes: results, targets };
+//|}
+//|
+//|// Sonuc discoveryCacheMinutes kadar cache'lenir. Merkez cevap vermezse son basarili sonuc "stale" olarak kullanilir.
+//|function getDiscovery(config, env, force = false) {
+//|  if (env.mode === 'static') return Promise.resolve(staticDiscovery(env));
+//|
+//|  let st = state.get(env.id);
+//|  if (!st) {
+//|    st = { ts: 0, promise: null, last: null };
+//|    state.set(env.id, st);
+//|  }
+//|  const ttl = config.discoveryCacheMinutes * 60000;
+//|  if (!force && st.promise && Date.now() - st.ts < ttl) return st.promise;
+//|
+//|  st.ts = Date.now();
+//|  const p = discover(env, st.last)
+//|    .then((res) => {
+//|      st.last = res;
+//|      return res;
+//|    })
+//|    .catch((err) => {
+//|      if (st.promise === p) {
+//|        st.promise = null;
+//|        st.ts = 0;
+//|      }
+//|      if (st.last) return { ...st.last, stale: true, error: describeError(err) };
+//|      throw err;
+//|    });
+//|  st.promise = p;
+//|  return p;
+//|}
+//|
+//|module.exports = { getDiscovery };
+//|
+//|=====END=====
+//|=====FILE src/qlikClient.js sha256=da75d1468e97cb0eae0c7797549a2cfbbcccf914713202671d708129a7ea35c4=====
+//|'use strict';
+//|const https = require('https');
+//|const crypto = require('crypto');
+//|
+//|const agents = new Map();
+//|
+//|function getAgent(env) {
+//|  if (!agents.has(env.id)) {
+//|    const opts = {
+//|      cert: env.tls.cert,
+//|      key: env.tls.key,
+//|      ca: env.tls.ca,
+//|      passphrase: env.tls.passphrase,
+//|      rejectUnauthorized: true,
+//|      keepAlive: true,
+//|      maxSockets: 10,
+//|    };
+//|    // Sertifika zinciri yine dogrulanir; sadece hostname eslesmesi atlanir.
+//|    if (env.skipHostnameCheck) opts.checkServerIdentity = () => undefined;
+//|    agents.set(env.id, new https.Agent(opts));
+//|  }
+//|  return agents.get(env.id);
+//|}
+//|
+//|// Her istek icin rastgele 16 karakterlik Xrfkey.
+//|function xrfkey() {
+//|  const chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+//|  const bytes = crypto.randomBytes(16);
+//|  let s = '';
+//|  for (const b of bytes) s += chars[b % chars.length];
+//|  return s;
+//|}
+//|
+//|// "" -> /qps/...   "vp1" -> /qps/vp1/...
+//|function base(vp) {
+//|  return vp ? `/qps/${encodeURIComponent(vp)}` : '/qps';
+//|}
+//|
+//|// target: { host, port }.  query: ek sorgu parametreleri (Xrfkey otomatik eklenir).
+//|function request(env, target, method, pathname, query = '') {
+//|  return new Promise((resolve, reject) => {
+//|    const key = xrfkey();
+//|    const req = https.request(
+//|      {
+//|        host: target.host,
+//|        port: target.port,
+//|        method,
+//|        path: `${pathname}?${query ? query + '&' : ''}Xrfkey=${key}`,
+//|        agent: getAgent(env),
+//|        timeout: env.requestTimeoutMs,
+//|        headers: {
+//|          'X-Qlik-Xrfkey': key,
+//|          'X-Qlik-User': `UserDirectory=${env.qlikUser.directory}; UserId=${env.qlikUser.id}`,
+//|          Accept: 'application/json',
+//|          'Content-Type': 'application/json',
+//|        },
+//|      },
+//|      (res) => {
+//|        const chunks = [];
+//|        res.on('data', (c) => chunks.push(c));
+//|        res.on('end', () => {
+//|          const text = Buffer.concat(chunks).toString('utf8');
+//|          let body = null;
+//|          if (text) {
+//|            try {
+//|              body = JSON.parse(text);
+//|            } catch {
+//|              body = text;
+//|            }
+//|          }
+//|          if (res.statusCode >= 200 && res.statusCode < 300) {
+//|            resolve({ status: res.statusCode, body });
+//|          } else {
+//|            const e = new Error(`HTTP ${res.statusCode}`);
+//|            e.status = res.statusCode;
+//|            e.qlikBody = body;
+//|            reject(e);
+//|          }
+//|        });
+//|      }
+//|    );
+//|    req.on('timeout', () => {
+//|      const e = new Error('Zaman asimi');
+//|      e.code = 'ETIMEDOUT';
+//|      req.destroy(e);
+//|    });
+//|    req.on('error', reject);
+//|    req.end();
+//|  });
+//|}
+//|
+//|// ---------- QPS (session) ----------
+//|
+//|// Qlik'in Attributes alani farkli bicimlerde gelebilir; duz bir objeye cevirir.
+//|function flattenAttributes(attrs) {
+//|  const out = {};
+//|  if (Array.isArray(attrs)) {
+//|    for (const a of attrs) {
+//|      if (!a || typeof a !== 'object') continue;
+//|      if ('Name' in a && 'Value' in a) out[a.Name] = a.Value;
+//|      else Object.assign(out, a);
+//|    }
+//|  } else if (attrs && typeof attrs === 'object') {
+//|    Object.assign(out, attrs);
+//|  }
+//|  return out;
+//|}
+//|
+//|function normalizeSession(raw) {
+//|  const attributes = flattenAttributes(raw.Attributes);
+//|  return {
+//|    sessionId: raw.SessionId || attributes.SessionId || attributes.sessionid || null,
+//|    userDirectory: raw.UserDirectory || '',
+//|    userId: raw.UserId || '',
+//|    userPrincipalName: attributes.UserPrincipalName || attributes.userprincipalname || null,
+//|    attributes,
+//|  };
+//|}
+//|
+//|async function listSessions(env, proxy, vp) {
+//|  const { body } = await request(env, proxy, 'GET', `${base(vp)}/session`);
+//|  if (!Array.isArray(body)) throw new Error('Beklenmeyen yanit (liste degil)');
+//|  return body.map(normalizeSession);
+//|}
+//|
+//|// Kullanicinin o proxy + virtual proxy'deki TUM session'larini dusurur.
+//|async function deleteUserSessions(env, proxy, vp, userDirectory, userId) {
+//|  const p = `${base(vp)}/user/${encodeURIComponent(userDirectory)}/${encodeURIComponent(userId)}`;
+//|  return request(env, proxy, 'DELETE', p);
+//|}
+//|
+//|// Tek session'i dusurur.
+//|async function deleteSession(env, proxy, vp, sessionId) {
+//|  return request(env, proxy, 'DELETE', `${base(vp)}/session/${encodeURIComponent(sessionId)}`);
+//|}
+//|
+//|// ---------- QRS (kesif) ----------
+//|
+//|// Merkezi node'dan proxy servisi aktif olan node'lari ceker.
+//|async function listProxyNodes(env) {
+//|  const { body } = await request(
+//|    env,
+//|    { host: env.qrs.host, port: env.qrs.port },
+//|    'GET',
+//|    '/qrs/servernodeconfiguration',
+//|    'filter=' + encodeURIComponent('proxyEnabled eq true')
+//|  );
+//|  if (!Array.isArray(body)) throw new Error('Beklenmeyen yanit (node listesi degil)');
+//|  return body.filter((n) => n && n.hostName);
+//|}
+//|
+//|// Bir node'un kendi QRS'inden, o node'daki proxy servisine bagli virtual proxy prefix'lerini ceker.
+//|// Default virtual proxy'nin prefix'i "" olarak doner.
+//|async function getLocalProxyPrefixes(env, host) {
+//|  const { body } = await request(env, { host, port: env.qrs.port }, 'GET', '/qrs/proxyservice/local');
+//|  const list = body && (body.virtualProxies || (body.settings && body.settings.virtualProxies));
+//|  if (!Array.isArray(list)) throw new Error('Yanitta virtualProxies listesi bulunamadi');
+//|  const out = [];
+//|  for (const v of list) {
+//|    const p = String(v && v.prefix != null ? v.prefix : '').trim().replace(/^\/+|\/+$/g, '');
+//|    if (!out.includes(p)) out.push(p);
+//|  }
+//|  return out;
+//|}
+//|
+//|module.exports = {
+//|  listSessions,
+//|  deleteUserSessions,
+//|  deleteSession,
+//|  listProxyNodes,
+//|  getLocalProxyPrefixes,
+//|  normalizeSession,
+//|};
+//|
+//|=====END=====
+//|=====FILE src/selftest.js sha256=9dab0d64b9338bdb3e93cd584d5b4d36389c125cd0aabaf8c14d8e6a72059a04=====
+//|'use strict';
+//|// Sunucuyu baslatmadan: proxy/VP kesfi + her host+VP icin session sorgusu dener.
+//|const { loadConfig } = require('./config');
+//|const client = require('./qlikClient');
+//|const { getDiscovery } = require('./discovery');
+//|const { describeError, mapLimit } = require('./util');
+//|
+//|const label = (vp) => (vp ? vp : '(default)');
+//|
+//|(async () => {
+//|  let config;
+//|  try {
+//|    config = loadConfig();
+//|  } catch (e) {
+//|    console.error('[HATA]', e.message);
+//|    process.exit(1);
+//|  }
+//|
+//|  let failed = 0;
+//|  for (const env of config.environments) {
+//|    console.log(`\n== ${env.name} (${env.id}) [${env.mode === 'qrs' ? 'dinamik kesif' : 'statik liste'}] ==`);
+//|
+//|    let disc;
+//|    try {
+//|      disc = await getDiscovery(config, env, true);
+//|    } catch (e) {
+//|      failed++;
+//|      console.log(`  KESIF HATASI (${env.qrs ? env.qrs.host + ':' + env.qrs.port : ''}) -> ${describeError(e)}`);
+//|      continue;
+//|    }
+//|
+//|    console.log(`  ${disc.nodes.length} proxy node bulundu:`);
+//|    for (const n of disc.nodes) {
+//|      if (n.ok) {
+//|        const note = n.stale ? '  (onceki liste kullanildi)' : '';
+//|        console.log(`    OK    ${n.host} -> ${n.prefixes.length} virtual proxy${note}`);
+//|      } else {
+//|        failed++;
+//|        console.log(`    HATA  ${n.host} -> ${n.error}`);
+//|      }
+//|    }
+//|
+//|    const results = await mapLimit(disc.targets, config.concurrency, async (t) => {
+//|      try {
+//|        const s = await client.listSessions(env, { host: t.host, port: t.port }, t.virtualProxy);
+//|        return { t, ok: true, count: s.length };
+//|      } catch (e) {
+//|        return { t, ok: false, error: describeError(e) };
+//|      }
+//|    });
+//|
+//|    console.log('  Session sorgulari:');
+//|    const byHost = new Map();
+//|    for (const r of results) {
+//|      if (!byHost.has(r.t.host)) byHost.set(r.t.host, []);
+//|      byHost.get(r.t.host).push(r);
+//|    }
+//|    for (const [host, rs] of byHost) {
+//|      const total = rs.reduce((n, r) => n + (r.ok ? r.count : 0), 0);
+//|      console.log(`    ${host}: ${rs.length} VP sorgulandi, toplam ${total} session`);
+//|      for (const r of rs) {
+//|        if (!r.ok) {
+//|          failed++;
+//|          console.log(`        HATA  /${label(r.t.virtualProxy)} -> ${r.error}`);
+//|        } else if (r.count > 0) {
+//|          console.log(`        /${label(r.t.virtualProxy)}  ${r.count} session`);
+//|        }
+//|      }
+//|    }
+//|  }
+//|  console.log(failed ? `\n${failed} hata var.` : '\nTum sorgular basarili.');
+//|  process.exit(failed ? 1 : 0);
+//|})();
+//|
+//|=====END=====
+//|=====FILE src/server.js sha256=32248c8e01d06ce551feb8d108d5d4ad0eba979e56b4b95b2ecf2995632fb74a=====
+//|'use strict';
+//|const http = require('http');
+//|const { loadConfig } = require('./config');
+//|const { getSnapshot } = require('./aggregator');
+//|const { getDiscovery } = require('./discovery');
+//|const actions = require('./actions');
+//|const { httpError, describeError } = require('./util');
+//|
+//|let config;
+//|try {
+//|  config = loadConfig();
+//|} catch (e) {
+//|  console.error('[HATA]', e.message);
+//|  process.exit(1);
+//|}
+//|
+//|const envMap = new Map(config.environments.map((e) => [e.id, e]));
+//|
+//|function send(res, status, obj) {
+//|  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+//|  res.end(JSON.stringify(obj, null, 2));
+//|}
+//|
+//|function getEnv(id) {
+//|  const env = envMap.get(decodeURIComponent(id));
+//|  if (!env) throw httpError(404, 'Ortam bulunamadi');
+//|  return env;
+//|}
+//|
+//|function readJsonBody(req) {
+//|  return new Promise((resolve, reject) => {
+//|    // JSON zorunlu: tarayicidaki baska sitelerden gelen basit form POST'lari reddedilir.
+//|    if (!String(req.headers['content-type'] || '').toLowerCase().startsWith('application/json')) {
+//|      return reject(httpError(415, 'Content-Type application/json olmali'));
+//|    }
+//|    let size = 0;
+//|    const chunks = [];
+//|    req.on('data', (c) => {
+//|      size += c.length;
+//|      if (size > 16384) {
+//|        reject(httpError(413, 'Istek cok buyuk'));
+//|        req.destroy();
+//|        return;
+//|      }
+//|      chunks.push(c);
+//|    });
+//|    req.on('end', () => {
+//|      try {
+//|        const t = Buffer.concat(chunks).toString('utf8');
+//|        resolve(t ? JSON.parse(t) : {});
+//|      } catch {
+//|        reject(httpError(400, 'Gecersiz JSON'));
+//|      }
+//|    });
+//|    req.on('error', reject);
+//|  });
+//|}
+//|
+//|const server = http.createServer(async (req, res) => {
+//|  try {
+//|    const url = new URL(req.url, 'http://localhost');
+//|    const p = url.pathname.replace(/\/+$/, '') || '/';
+//|    const ctx = { actor: 'anonim', ip: req.socket.remoteAddress }; // Faz 4: AD kullanicisi
+//|    const q = (name) => url.searchParams.get(name) === '1';
+//|
+//|    if (req.method === 'GET' && p === '/') {
+//|      return send(res, 200, {
+//|        app: 'qlik-session-manager',
+//|        phase: 2,
+//|        endpoints: [
+//|          'GET  /api/environments',
+//|          'GET  /api/environments/:env/discovery[?rediscover=1]',
+//|          'GET  /api/environments/:env/users[?refresh=1][&rediscover=1]',
+//|          'POST /api/environments/:env/kill-user    {host, virtualProxy, userDirectory, userId}',
+//|          'POST /api/environments/:env/kill-session {host, virtualProxy, sessionId}',
+//|        ],
+//|      });
+//|    }
+//|
+//|    if (req.method === 'GET' && p === '/api/environments') {
+//|      return send(
+//|        res,
+//|        200,
+//|        config.environments.map((e) => ({ id: e.id, name: e.name, mode: e.mode }))
+//|      );
+//|    }
+//|
+//|    let m;
+//|    if (req.method === 'GET' && (m = p.match(/^\/api\/environments\/([^/]+)\/discovery$/))) {
+//|      const env = getEnv(m[1]);
+//|      try {
+//|        return send(res, 200, await getDiscovery(config, env, q('rediscover')));
+//|      } catch (e) {
+//|        throw httpError(502, `Proxy kesfi basarisiz: ${describeError(e)}`);
+//|      }
+//|    }
+//|    if (req.method === 'GET' && (m = p.match(/^\/api\/environments\/([^/]+)\/users$/))) {
+//|      const env = getEnv(m[1]);
+//|      return send(res, 200, await getSnapshot(config, env, { refresh: q('refresh'), rediscover: q('rediscover') }));
+//|    }
+//|    if (req.method === 'POST' && (m = p.match(/^\/api\/environments\/([^/]+)\/kill-user$/))) {
+//|      const env = getEnv(m[1]);
+//|      return send(res, 200, await actions.killUser(config, env, await readJsonBody(req), ctx));
+//|    }
+//|    if (req.method === 'POST' && (m = p.match(/^\/api\/environments\/([^/]+)\/kill-session$/))) {
+//|      const env = getEnv(m[1]);
+//|      return send(res, 200, await actions.killSession(config, env, await readJsonBody(req), ctx));
+//|    }
+//|
+//|    throw httpError(404, 'Bulunamadi');
+//|  } catch (e) {
+//|    const status = e.status || 500;
+//|    if (status >= 500 && status !== 502) console.error(e);
+//|    send(res, status, { error: e.message });
+//|  }
+//|});
+//|
+//|server.listen(config.server.port, config.server.host, () => {
+//|  console.log(`Qlik Session Manager dinliyor: http://${config.server.host}:${config.server.port}`);
+//|  for (const e of config.environments) {
+//|    if (e.mode === 'qrs') {
+//|      console.log(`  [${e.id}] dinamik kesif: QRS ${e.qrs.host}:${e.qrs.port}`);
+//|    } else {
+//|      console.log(
+//|        `  [${e.id}] statik liste: ${e.proxies.length} proxy x ${e.virtualProxies.length} virtual proxy`
+//|      );
+//|    }
+//|    // Baslangicta kesfi isit, sonucu yazdir.
+//|    getDiscovery(config, e)
+//|      .then((d) => {
+//|        const ok = d.nodes.filter((n) => n.ok).length;
+//|        console.log(`  [${e.id}] kesif tamam: ${ok}/${d.nodes.length} proxy node, ${d.targets.length} host+VP sorgusu`);
+//|        for (const n of d.nodes) if (!n.ok) console.log(`  [${e.id}]   HATA ${n.host}: ${n.error}`);
+//|      })
+//|      .catch((err) => console.error(`  [${e.id}] KESIF HATASI: ${describeError(err)}`));
+//|  }
+//|});
+//|
+//|=====END=====
+//|=====FILE src/util.js sha256=678d44ac93608d1d3bce013855b6440936652312c161c6829993bb94f6b7dc17=====
+//|'use strict';
+//|
+//|function httpError(status, message) {
+//|  const e = new Error(message);
+//|  e.status = status;
+//|  return e;
+//|}
+//|
+//|// Ag/Qlik hatalarini okunabilir tek satira cevirir.
+//|function describeError(err) {
+//|  if (!err) return 'Bilinmeyen hata';
+//|  const parts = [];
+//|  if (err.code) parts.push(err.code);
+//|  if (err.message) parts.push(err.message);
+//|  if (err.qlikBody) {
+//|    const b = typeof err.qlikBody === 'string' ? err.qlikBody : JSON.stringify(err.qlikBody);
+//|    parts.push(b.slice(0, 200));
+//|  }
+//|  return parts.join(' - ') || 'Bilinmeyen hata';
+//|}
+//|
+//|// En fazla `limit` islemi ayni anda calistirir, sirayi korur.
+//|async function mapLimit(items, limit, fn) {
+//|  const out = new Array(items.length);
+//|  let i = 0;
+//|  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+//|    while (i < items.length) {
+//|      const idx = i++;
+//|      out[idx] = await fn(items[idx]);
+//|    }
+//|  });
+//|  await Promise.all(workers);
+//|  return out;
+//|}
+//|
+//|module.exports = { httpError, describeError, mapLimit };
+//|
+//|=====END=====
